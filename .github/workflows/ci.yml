@@ -12,9 +12,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: crystal-lang/install-crystal@v1
         with:
-          crystal: 1.22.3
+          crystal: latest
       - name: Check formatting
         run: crystal tool format --check src/ spec/
+      - name: Check docs generation
+        run: crystal docs -o /tmp/docs && rm -rf /tmp/docs
       - name: Run specs
         run: crystal spec
       - name: Run specs (execution_context)

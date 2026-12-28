@@ -8,15 +8,11 @@ describe ConcurrentTLS::Socket do
     port = server.local_address.port
     begin
       handle = ->(sock : TCPSocket) do
-        tls = ConcurrentTLS::Socket.server(sock, bundle.server_context)
-        begin
-          line = tls.gets
-          if line
+        ConcurrentTLS::Socket.server(sock, bundle.server_context) do |tls|
+          if line = tls.gets
             tls << line.upcase << "\n"
             tls.flush
           end
-        ensure
-          tls.close
         end
   rescue
     sock.close rescue nil
@@ -28,24 +24,76 @@ describe ConcurrentTLS::Socket do
         end
       end
 
-      # Valid IP hostname
-      tls = ConcurrentTLS::Socket.client(TCPSocket.new("127.0.0.1", port), bundle.client_context, "127.0.0.1")
-      tls << "hello\n"
-      tls.flush
-      tls.gets.should eq "HELLO"
-      tls.close
+      # Valid IP hostname (block form)
+      ConcurrentTLS::Socket.client(TCPSocket.new("127.0.0.1", port), bundle.client_context, "127.0.0.1") do |tls|
+        tls << "hello\n"
+        tls.flush
+        tls.gets.should eq "HELLO"
+      end
 
       # Valid DNS hostname
-      tls2 = ConcurrentTLS::Socket.client(TCPSocket.new("127.0.0.1", port), bundle.client_context, "localhost")
-      tls2 << "world\n"
-      tls2.flush
-      tls2.gets.should eq "WORLD"
-      tls2.close
+      ConcurrentTLS::Socket.client(TCPSocket.new("127.0.0.1", port), bundle.client_context, "localhost") do |tls2|
+        tls2 << "world\n"
+        tls2.flush
+        tls2.gets.should eq "WORLD"
+      end
 
       # Mismatched hostname must fail verification
       expect_raises(ConcurrentTLS::Error) do
         ConcurrentTLS::Socket.client(TCPSocket.new("127.0.0.1", port), bundle.client_context, "wrong.example.com")
       end
+    ensure
+      server.close
+      bundle.cleanup
+    end
+  end
+
+  it "exposes TLS inspection helpers, addresses, timeouts, and sync_close" do
+    bundle = TLSTestHelper.generate_cert
+    server = TCPServer.new("127.0.0.1", 0)
+    port = server.local_address.port
+    begin
+      server_ctx = bundle.server_context
+      server_ctx.alpn_protocol = "tremula/1"
+      client_ctx = bundle.client_context
+      client_ctx.alpn_protocol = "tremula/1"
+
+      server_info = Channel({String?, String?, String}).new(1)
+      spawn do
+        raw = server.accept
+        ConcurrentTLS::Socket.server(raw, server_ctx) do |tls|
+          server_info.send({tls.hostname, tls.alpn_protocol, tls.tls_version})
+          tls.gets
+        end
+      end
+
+      raw_client = TCPSocket.new("127.0.0.1", port)
+      tls = ConcurrentTLS::Socket.client(raw_client, client_ctx, "localhost", sync_close: false)
+      tls.sync_close?.should be_false
+      tls.alpn_protocol.should eq "tremula/1"
+      tls.tls_version.should start_with("TLS")
+      tls.cipher.should_not be_empty
+      tls.peer_certificate.should_not be_nil
+      tls.local_address.should eq raw_client.local_address
+      tls.remote_address.should eq raw_client.remote_address
+
+      tls.read_timeout = 3.seconds
+      tls.write_timeout = 4.seconds
+      tls.read_timeout.should eq 3.seconds
+      tls.write_timeout.should eq 4.seconds
+
+      tls << "bye\n"
+      tls.flush
+      sni, alpn, ver = server_info.receive
+      sni.should eq "localhost"
+      alpn.should eq "tremula/1"
+      ver.should start_with("TLS")
+
+      tls.close
+      tls.closed?.should be_true
+      raw_client.closed?.should be_false
+      raw_client.write_timeout.should eq 4.seconds
+      raw_client.close
     ensure
       server.close
       bundle.cleanup
@@ -61,8 +109,7 @@ describe ConcurrentTLS::Socket do
       server_done = Channel(Exception?).new(1)
       spawn do
         raw = server.accept
-        tls = ConcurrentTLS::Socket.server(raw, bundle.server_context)
-        begin
+        ConcurrentTLS::Socket.server(raw, bundle.server_context) do |tls|
           reader_done = Channel(Exception?).new(1)
           # Server reads `count` frames from client while concurrently pushing `count` frames to client.
           spawn do
@@ -83,36 +130,107 @@ describe ConcurrentTLS::Socket do
           end
           tls.flush
           server_done.send(reader_done.receive)
-        rescue ex
-          server_done.send(ex)
-        ensure
-          tls.close
         end
+      rescue ex
+        server_done.send(ex)
       end
 
-      client = ConcurrentTLS::Socket.client(TCPSocket.new("127.0.0.1", port), bundle.client_context, "127.0.0.1")
-      client_read_done = Channel(Exception?).new(1)
-      spawn do
-        begin
-          count.times do |i|
-            line = client.gets
-            raise "client expected s:#{i}, got #{line.inspect}" unless line == "s:#{i}"
+      ConcurrentTLS::Socket.client(TCPSocket.new("127.0.0.1", port), bundle.client_context, "127.0.0.1") do |client|
+        client_read_done = Channel(Exception?).new(1)
+        spawn do
+          begin
+            count.times do |i|
+              line = client.gets
+              raise "client expected s:#{i}, got #{line.inspect}" unless line == "s:#{i}"
+            end
+            client_read_done.send(nil)
+          rescue ex
+            client_read_done.send(ex)
           end
-          client_read_done.send(nil)
-        rescue ex
-          client_read_done.send(ex)
         end
+
+        count.times do |i|
+          client << "c:#{i}\n"
+          client.flush if (i & 7) == 7
+        end
+        client.flush
+
+        client_read_done.receive.try { |ex| raise ex }
+        server_done.receive.try { |ex| raise ex }
+      end
+    ensure
+      server.close
+      bundle.cleanup
+    end
+  end
+
+  it "handles 8 concurrent writer fibers alongside a continuous reader without deadlocking" do
+    bundle = TLSTestHelper.generate_cert
+    server = TCPServer.new("127.0.0.1", 0)
+    port = server.local_address.port
+    writers = 8
+    per_writer = 250
+    total = writers * per_writer
+    payload = "x" * 256
+
+    begin
+      server_done = Channel(Exception?).new(1)
+      spawn do
+        raw = server.accept
+        ConcurrentTLS::Socket.server(raw, bundle.server_context) do |tls|
+          total.times do
+            line = tls.gets
+            raise "unexpected EOF on server" unless line
+            tls << line << "\n"
+            tls.flush
+          end
+          server_done.send(nil)
+        end
+      rescue ex
+        server_done.send(ex)
       end
 
-      count.times do |i|
-        client << "c:#{i}\n"
-        client.flush if (i & 7) == 7
-      end
-      client.flush
+      ConcurrentTLS::Socket.client(TCPSocket.new("127.0.0.1", port), bundle.client_context, "127.0.0.1") do |client|
+        client.sync = true
+        received = Channel(Int32 | Exception).new(1)
+        spawn do
+          begin
+            seen = 0
+            total.times do
+              line = client.gets
+              raise "unexpected EOF on client after #{seen}" unless line
+              seen += 1
+            end
+            received.send(seen)
+          rescue ex
+            received.send(ex)
+          end
+        end
 
-      client_read_done.receive.try { |ex| raise ex }
-      server_done.receive.try { |ex| raise ex }
-      client.close
+        write_done = Channel(Exception?).new(writers)
+        writers.times do |w|
+          spawn do
+            begin
+              per_writer.times do |i|
+                msg = "#{w}:#{i}:#{payload}\n"
+                client.write(msg.to_slice)
+              end
+              write_done.send(nil)
+            rescue ex
+              write_done.send(ex)
+            end
+          end
+        end
+
+        writers.times do
+          write_done.receive.try { |ex| raise ex }
+        end
+
+        res = received.receive
+        raise res if res.is_a?(Exception)
+        res.should eq total
+        server_done.receive.try { |ex| raise ex }
+      end
     ensure
       server.close
       bundle.cleanup
@@ -132,8 +250,7 @@ describe ConcurrentTLS::Socket do
       server_hash = Channel(String | Exception).new(1)
       spawn do
         raw = server.accept
-        tls = ConcurrentTLS::Socket.server(raw, bundle.server_context)
-        begin
+        ConcurrentTLS::Socket.server(raw, bundle.server_context) do |tls|
           write_done = Channel(Exception?).new(1)
           spawn do
             begin
@@ -149,36 +266,34 @@ describe ConcurrentTLS::Socket do
           tls.read_fully(buf)
           write_done.receive.try { |ex| raise ex }
           server_hash.send(Digest::SHA256.hexdigest(buf))
-        rescue ex
-          server_hash.send(ex)
-        ensure
-          tls.close
         end
+      rescue ex
+        server_hash.send(ex)
       end
 
-      client = ConcurrentTLS::Socket.client(TCPSocket.new("127.0.0.1", port), bundle.client_context, "127.0.0.1")
-      client_hash = Channel(String | Exception).new(1)
-      spawn do
-        begin
-          buf = Bytes.new(payload_b.size)
-          client.read_fully(buf)
-          client_hash.send(Digest::SHA256.hexdigest(buf))
-        rescue ex
-          client_hash.send(ex)
+      ConcurrentTLS::Socket.client(TCPSocket.new("127.0.0.1", port), bundle.client_context, "127.0.0.1") do |client|
+        client_hash = Channel(String | Exception).new(1)
+        spawn do
+          begin
+            buf = Bytes.new(payload_b.size)
+            client.read_fully(buf)
+            client_hash.send(Digest::SHA256.hexdigest(buf))
+          rescue ex
+            client_hash.send(ex)
+          end
         end
+
+        client.write(payload_a)
+        client.flush
+
+        res_c = client_hash.receive
+        raise res_c if res_c.is_a?(Exception)
+        res_c.should eq digest_b
+
+        res_s = server_hash.receive
+        raise res_s if res_s.is_a?(Exception)
+        res_s.should eq digest_a
       end
-
-      client.write(payload_a)
-      client.flush
-
-      res_c = client_hash.receive
-      raise res_c if res_c.is_a?(Exception)
-      res_c.should eq digest_b
-
-      res_s = server_hash.receive
-      raise res_s if res_s.is_a?(Exception)
-      res_s.should eq digest_a
-      client.close
     ensure
       server.close
       bundle.cleanup

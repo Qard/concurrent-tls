@@ -1,5 +1,5 @@
 name: concurrent-tls
-version: 0.1.0
+version: 1.0.0
 description: |
   Full-duplex, fiber- and thread-safe TLS sockets for Crystal over OpenSSL memory BIOs.
 
