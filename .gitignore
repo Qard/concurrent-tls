@@ -1,0 +1,8 @@
+/bin/
+/lib/
+/.shards/
+/docs/
+/shard.lock
+*.dwarf
+.DS_Store
+.env
